@@ -200,7 +200,12 @@ jobs:
                   require(match(r"[0-9a-f]{40}", head), "Invalid proof head SHA")
               else:
                   require(branch is None and head is None,"Use inline or prebuilt branch, not both")
-              require(match(r"[A-Za-z0-9-]{1,64}", lease), "Invalid lease")
+              mode = q.get("mode", "leased")
+              require(mode in ("leased", "proof-of", "unleased"), "Invalid delivery mode")
+              unleased = mode == "unleased"
+              require((lease is None and unleased) or (not unleased and match(r"[A-Za-z0-9-]{1,64}", lease)), "Invalid lease/mode")
+              if unleased:
+                  require(all(k in q for k in ("proof_sha256", "base_sha", "statement_hash")), "Unleased proof requires exact validation receipt")
               enhanced = any(k in q for k in ("proof_sha256", "base_sha", "statement_hash"))
               if enhanced:
                   require(match(r"[a-f0-9]{64}", q.get("proof_sha256")) and match(r"[a-f0-9]{64}", q.get("statement_hash"))
@@ -267,20 +272,31 @@ jobs:
                   status, step = request(DESK + "/step?" + query(gap=unit))
                   if status == 200 and isinstance(step, dict) and step.get("state") not in (None, "open", "leased", "pr_open"):
                       return {"status": "SKIPPED", "reason": "Unit is no longer open or leased"}
-                  status, beat = request(DESK + "/beat?" + query(lease=lease), "POST")
-                  if status == 410 and isinstance(beat, dict) and beat.get("withdrawn") is True:
-                      return {"status": "SKIPPED", "reason": "Unit withdrawn"}
-                  require(status in (200, 201, 204, 410), "Lease renewal failed: HTTP " + str(status))
-                  # The desk grants finished proofs a racing lease while another PR is queued.
-                  if isinstance(step, dict) and step.get("state") == "pr_open":
-                      require(status in (200, 201, 204), "Racing submission requires an active lease")
+                  if unleased:
+                      require(status == 200 and isinstance(step, dict), "Unleased Desk step unavailable")
+                      require(step.get("state") == "open" and not step.get("holders") or q.get("allow_held") is True and step.get("state") in ("open","leased"), "Unleased task is competing or not open")
+                      # Search index is an additional independent check, not the Desk authority.
+                      query_text = 'repo:' + UPSTREAM + ' is:pr in:title "' + unit + '"'
+                      _, search = gh("/search/issues?" + query(q=query_text, per_page=100), token=PAT)
+                      require(not search.get("incomplete_results") and search.get("total_count", 101) <= 100, "Unit PR lookup incomplete")
+                      for item in search.get("items", []):
+                          if item.get("title") == unit and (item.get("state") == "open" or (item.get("pull_request") or {}).get("merged_at")):
+                              return {"status":"SKIPPED","reason":"Competing or merged same-unit PR","pr":item["number"]}
+                  else:
+                      status, beat = request(DESK + "/beat?" + query(lease=lease), "POST")
+                      if status == 410 and isinstance(beat, dict) and beat.get("withdrawn") is True:
+                          return {"status": "SKIPPED", "reason": "Unit withdrawn"}
+                      require(status in (200, 201, 204, 410), "Lease renewal failed: HTTP " + str(status))
+                      # The desk grants finished proofs a racing lease while another PR is queued.
+                      if isinstance(step, dict) and step.get("state") == "pr_open":
+                          require(status in (200, 201, 204), "Racing submission requires an active lease")
                   _, info = gh("/repos/" + FORK + "/branches/" + urlq(branch))
                   require(info["commit"]["sha"] == head, "Proof branch changed before submission")
                   duplicate = account_existing(unit)
                   if duplicate is not None:
                       return {"status": "DUPLICATE", "reason": "Account already has an open or merged PR for this unit",
                               "pr": duplicate["number"], "pr_url": duplicate["html_url"], "existing_head_sha": duplicate["head"]["sha"]}
-                  payload = {"title": unit, "body": "Lease: " + lease, "head": "vipox233:" + branch,
+                  payload = {"title": unit, "body": "Unleased proof checked locally with the pinned Lean toolchain." if unleased else "Lease: " + lease, "head": "vipox233:" + branch,
                              "base": "main", "maintainer_can_modify": True}
                   status, pr = gh("/repos/" + UPSTREAM + "/pulls", "POST", payload, PAT, (201, 422))
                   if status == 422:
@@ -294,12 +310,13 @@ jobs:
               require(pr["head"]["sha"] == head and pr["title"] == unit, "PR head or title differs from request")
               # A created PR is a durable result even if the release call has a transient failure.
               release_http = None
-              try:
-                  release_http, _ = request(DESK + "/release?" + query(lease=lease, reason="submitted"), "POST")
-              except (OSError, RuntimeError):
-                  pass
+              if not unleased:
+                  try:
+                      release_http, _ = request(DESK + "/release?" + query(lease=lease, reason="submitted"), "POST")
+                  except (OSError, RuntimeError):
+                      pass
               return {"status": "SUBMITTED", "pr": pr["number"], "pr_url": pr["html_url"],
-                      "head_sha": head, "lease_released": release_http in (200, 201, 204),
+                      "head_sha": head, "delivery_mode": mode, "lease_released": None if unleased else release_http in (200, 201, 204),
                       "release_http": release_http}
           
           def save_result(name, result):
